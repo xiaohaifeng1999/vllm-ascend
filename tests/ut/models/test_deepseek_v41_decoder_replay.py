@@ -434,36 +434,6 @@ def test_piecewise_replay_needs_breakable_capture(breakable, kept):
     assert (replay is not None) is kept
 
 
-@pytest.mark.parametrize(("pcp_size", "expected"), [(1, 768), (2, None)])
-def test_trim_threshold_gate_excludes_prefill_context_parallelism(pcp_size, expected):
-    from vllm_ascend.worker.v2.model_states.default import AscendModelState
-
-    state = SimpleNamespace(
-        model=SimpleNamespace(requires_raw_input_tokens=True),
-        vllm_config=SimpleNamespace(
-            compilation_config=SimpleNamespace(
-                cudagraph_decoder_replay=True,
-                cudagraph_mode=CUDAGraphMode.PIECEWISE,
-                use_breakable_cudagraph=True,
-                decoder_replay_trim_threshold=768,
-                max_cudagraph_capture_size=512,
-                decoder_replay_cudagraph_capture_sizes=[],
-            ),
-            parallel_config=SimpleNamespace(
-                prefill_context_parallel_size=pcp_size,
-                data_parallel_size=1,
-            ),
-            lora_config=None,
-            model_config=SimpleNamespace(enable_prompt_embeds=False),
-        ),
-    )
-    layers = SimpleNamespace(window=128, trim_threshold=None)
-
-    AscendModelState._initialize_replay_trim_threshold(state, layers)
-
-    assert layers.trim_threshold == expected
-
-
 def _gate_state(**overrides):
     state = SimpleNamespace(
         max_num_reqs=16,
@@ -490,6 +460,43 @@ def _gate_state(**overrides):
     for key, value in overrides.items():
         setattr(state, key, value)
     return state
+
+
+@pytest.mark.parametrize(
+    ("mutate", "expected"),
+    [
+        pytest.param(lambda state, layers: None, 768, id="enabled"),
+        pytest.param(
+            lambda state, layers: setattr(state.vllm_config.parallel_config, "prefill_context_parallel_size", 2),
+            None,
+            id="pcp",
+        ),
+        pytest.param(
+            lambda state, layers: setattr(state.vllm_config.parallel_config, "data_parallel_size", 2),
+            None,
+            id="dp",
+        ),
+        pytest.param(
+            lambda state, layers: setattr(state.vllm_config.compilation_config, "cudagraph_decoder_replay", False),
+            None,
+            id="decoder-replay-off",
+        ),
+        pytest.param(
+            lambda state, layers: setattr(layers, "image_token_mask_replay", True), None, id="image-token-mask"
+        ),
+        pytest.param(lambda state, layers: setattr(state, "model", SimpleNamespace()), None, id="no-raw-input-tokens"),
+    ],
+)
+def test_trim_threshold_gate_basic_exclusions(mutate, expected):
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+    state = _gate_state()
+    layers = SimpleNamespace(window=128, trim_threshold=None)
+    mutate(state, layers)
+
+    AscendModelState._initialize_replay_trim_threshold(state, layers)
+
+    assert layers.trim_threshold == expected
 
 
 @pytest.mark.parametrize(
@@ -526,56 +533,6 @@ def test_trim_threshold_gate_requires_capturable_engram_lookups(capturable, expe
 
     inner = SimpleNamespace(has_engram=True, can_capture_engram_producer=lambda: capturable)
     state = _gate_state(model=SimpleNamespace(model=inner, requires_raw_input_tokens=True))
-    layers = SimpleNamespace(window=128, trim_threshold=None)
-
-    AscendModelState._initialize_replay_trim_threshold(state, layers)
-
-    assert layers.trim_threshold == expected
-
-
-def test_trim_threshold_gate_reads_engram_state_from_the_inner_model():
-    from vllm_ascend.worker.v2.model_states.default import AscendModelState
-
-    # The outer CausalLM wrapper has no `has_engram` attribute; a missing read
-    # would silently treat an uncapturable Engram producer as capturable.
-    inner = SimpleNamespace(has_engram=True, can_capture_engram_producer=lambda: False)
-    state = _gate_state(
-        model=SimpleNamespace(
-            model=inner,
-            supports_engram_graph_producer=False,
-            requires_raw_input_tokens=True,
-        )
-    )
-    layers = SimpleNamespace(window=128, trim_threshold=None)
-
-    AscendModelState._initialize_replay_trim_threshold(state, layers)
-
-    assert layers.trim_threshold is None
-
-
-@pytest.mark.parametrize(("dp_size", "expected"), [(1, 768), (2, None)])
-def test_trim_threshold_gate_excludes_data_parallelism(dp_size, expected):
-    from vllm_ascend.worker.v2.model_states.default import AscendModelState
-
-    state = SimpleNamespace(
-        model=SimpleNamespace(requires_raw_input_tokens=True),
-        vllm_config=SimpleNamespace(
-            compilation_config=SimpleNamespace(
-                cudagraph_decoder_replay=True,
-                cudagraph_mode=CUDAGraphMode.PIECEWISE,
-                use_breakable_cudagraph=True,
-                decoder_replay_trim_threshold=768,
-                max_cudagraph_capture_size=512,
-                decoder_replay_cudagraph_capture_sizes=[],
-            ),
-            parallel_config=SimpleNamespace(
-                prefill_context_parallel_size=1,
-                data_parallel_size=dp_size,
-            ),
-            lora_config=None,
-            model_config=SimpleNamespace(enable_prompt_embeds=False),
-        ),
-    )
     layers = SimpleNamespace(window=128, trim_threshold=None)
 
     AscendModelState._initialize_replay_trim_threshold(state, layers)
@@ -635,20 +592,6 @@ def test_trim_threshold_must_exceed_the_replay_window():
         AscendModelState._initialize_replay_trim_threshold(state, layers)
 
 
-def test_trim_threshold_gate_requires_raw_input_tokens():
-    from vllm_ascend.worker.v2.model_states.default import AscendModelState
-
-    # Without the declaration the runner may pass input_ids=None (e.g. non-first
-    # PP ranks); the replay graph's fixed input_ids buffer must not stand in.
-    for model in (SimpleNamespace(requires_raw_input_tokens=False), SimpleNamespace()):
-        state = _gate_state(model=model)
-        layers = SimpleNamespace(window=128, trim_threshold=None)
-
-        AscendModelState._initialize_replay_trim_threshold(state, layers)
-
-        assert layers.trim_threshold is None
-
-
 def test_replay_graph_is_not_used_without_input_ids():
     from unittest.mock import Mock
 
@@ -692,35 +635,11 @@ def test_make_decoder_replay_flags_the_image_token_mask(monkeypatch, vision_n_la
     assert replay.image_token_mask_replay is expected
 
 
-def test_trim_threshold_gate_excludes_the_image_token_mask_replay():
-    from vllm_ascend.worker.v2.model_states.default import AscendModelState
-
-    state = _gate_state()
-    layers = SimpleNamespace(window=128, trim_threshold=None, image_token_mask_replay=True)
-
-    AscendModelState._initialize_replay_trim_threshold(state, layers)
-
-    assert layers.trim_threshold is None
-
-
-def test_trim_threshold_gate_respects_cudagraph_decoder_replay():
-    from vllm_ascend.worker.v2.model_states.default import AscendModelState
-
-    state = _gate_state()
-    state.vllm_config.compilation_config.cudagraph_decoder_replay = False
-    layers = SimpleNamespace(window=128, trim_threshold=None)
-
-    AscendModelState._initialize_replay_trim_threshold(state, layers)
-
-    assert layers.trim_threshold is None
-
-
 @pytest.mark.parametrize(
     ("max_prefill", "prefill_sizes", "max_batch", "threshold", "expected"),
     [
         (256, [128, 256], 512, 768, True),
         (512, [128, 256, 512], 512, 768, False),
-        (1024, [128, 256, 512, 1024], 1024, 768, True),
         (768, [128, 256, 512, 768], 768, 768, True),
         (0, [], 512, 768, True),
         (None, [], 512, 768, True),

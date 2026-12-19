@@ -35,13 +35,11 @@ def test_default_buckets_step_by_window_and_include_short_prompts():
     # can never be selected.
     limited = _sizes(max_num_seqs=32, max_num_batched_tokens=2048, max_cudagraph_capture_size=8192)
     assert limited[-1] == 2048
-    assert max(limited) <= 2048
 
     # Shared expert DP / sequence-parallel MoE need TP-multiple widths.
     aligned = _sizes(tp_pad=8)
     assert aligned[0] == 8
     assert all(size % 8 == 0 for size in aligned)
-    assert 4 not in aligned
 
 
 def test_explicit_sizes_win_and_are_validated():

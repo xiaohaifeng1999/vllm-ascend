@@ -147,8 +147,8 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
             forward_context.batch_descriptor = BatchDescriptor(num_tokens=bucket)
             return contextlib.nullcontext()
 
-        # Capture phase: every graph is captured before any replay.
-        manager.capture(prepare)
+        # Capture phase: the outer model graph first, then the inner graphs,
+        # as at engine startup; every graph is captured before any replay.
         outer = BreakableACLGraphWrapper(outer_layers, _config())
         forward_context.batch_descriptor = BatchDescriptor(num_tokens=OUTER_ROWS)
         outer_hidden = torch.empty(OUTER_ROWS, HC, HIDDEN, dtype=torch.float32, device=device)
@@ -178,21 +178,30 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
             outer(outer_hidden, outer_pre_mix, outer_positions, outer_input_ids)
         torch.npu.synchronize()
 
+        manager.capture(prepare)
         layers.context_factory = replay_context
-        layers.run_graph = manager.run
+        graph_calls = []
 
-        # Replay phase: the outer graph breaks out to inner buckets
-        # 128 -> 256 -> 512 -> 128, with fresh deterministic data each step.
-        for step, kept in enumerate((128, 256, 512, 128), start=1):
+        def run_graph(rows, hidden, pre_mix, positions, input_ids, *, bucket=None):
+            graph_calls.append(bucket)
+            return manager.run(rows, hidden, pre_mix, positions, input_ids, bucket=bucket)
+
+        layers.run_graph = run_graph
+
+        # Replay phase: the outer graph breaks out to the prepared inner buckets
+        # 128 -> 256 -> 512 -> 128. Kept rows and bucket width differ for some
+        # steps: the prepared metadata width must win over the kept row count.
+        for step, (kept, bucket) in enumerate(((128, 128), (100, 256), (400, 512), (64, 128)), start=1):
             hidden, pre_mix, positions, input_ids = load(step)
             rows = torch.arange(OUTER_ROWS - kept, OUTER_ROWS, dtype=torch.int64, device=device)
             layers.rows = rows
             layers.num_actual_rows = kept
-            layers.num_padded_rows = acl_mod.replay_bucket(SIZES, kept)
+            layers.num_padded_rows = bucket
             forward_context.batch_descriptor = BatchDescriptor(num_tokens=OUTER_ROWS)
 
             out_hidden, out_pre_mix = outer(outer_hidden, outer_pre_mix, outer_positions, outer_input_ids)
             torch.npu.synchronize()
+            assert graph_calls[-1] == bucket
 
             scaled_hidden = hidden * 1.5
             scaled_pre_mix = pre_mix + 1.0
