@@ -362,7 +362,10 @@ def test_piecewise_replay_batch_follows_the_graph_token_count(monkeypatch):
 
 
 def test_piecewise_break_writes_fixed_output_buffers():
+    calls = []
+
     def run_layers(hidden, pre_mix, positions, input_ids):
+        calls.append(1)
         return hidden + 1, pre_mix + 2
 
     replay = replay_mod.AscendDecoderReplayLayers(2, run_layers, [])
@@ -383,6 +386,14 @@ def test_piecewise_break_writes_fixed_output_buffers():
     second = replay._run_in_graph_break(hidden, pre_mix, positions, None)
     assert [out.data_ptr() for out in second] == addresses
     torch.testing.assert_close(second[0], torch.tensor([[1.0, 2.0], [3.0, 4.0], [0.0, 0.0], [0.0, 0.0]]))
+
+    # A skip decided at replay time must also stay inside the break: the layers
+    # do not run, and the fixed buffers are zeroed in place.
+    replay.skip_decoder = True
+    third = replay._run_in_graph_break(hidden, pre_mix, positions, None)
+    assert [out.data_ptr() for out in third] == addresses
+    assert all(not out.count_nonzero() for out in third)
+    assert len(calls) == 2
 
 
 def _piecewise_replay_inputs(breakable: bool):

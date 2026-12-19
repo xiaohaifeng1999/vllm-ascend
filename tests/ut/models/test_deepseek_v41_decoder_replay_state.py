@@ -471,15 +471,23 @@ def test_replay_metadata_preserves_pcp_layout_contract(
     assert result["decoder.swa_cache"] is metadata
 
 
-@pytest.mark.parametrize(("mode", "prepares"), [(CUDAGraphMode.FULL, False), (CUDAGraphMode.PIECEWISE, True)])
-def test_graph_step_clears_previous_replay(state, mode, prepares):
-    state.layers.trim_threshold = 8
+@pytest.mark.parametrize(
+    ("mode", "threshold", "prepares"),
+    [
+        (CUDAGraphMode.FULL, 16, False),
+        (CUDAGraphMode.PIECEWISE, 16, True),
+        (CUDAGraphMode.PIECEWISE, 17, False),
+        (CUDAGraphMode.PIECEWISE, None, False),
+    ],
+)
+def test_graph_step_clears_previous_replay(state, mode, threshold, prepares):
+    state.layers.trim_threshold = threshold
     state.layers.rows = torch.arange(2)
 
     state.prepare(inputs(), mode)
 
     # FULL graphs keep the whole batch and clear the previous replay batch;
-    # only a wide enough PIECEWISE graph breaks out and prepares one.
+    # a PIECEWISE graph prepares one only at or above the trim threshold.
     assert state._gather.called is prepares
     if prepares:
         assert state.layers.rows is not None
@@ -750,6 +758,17 @@ def test_graph_bucket_covers_the_tp_padded_width(state, monkeypatch):
     assert state.num_tokens == 8
     assert state.layers.num_padded_rows == 8
     assert state.layers.run_graph is state.graphs.run
+
+    # A compacted batch still wider than every bucket falls back to eager; the
+    # trimmed rows and the TP-padded width still stay as prepared.
+    state.graphs = SimpleNamespace(sizes=[4], run=Mock())
+    state.prepare(replay_inputs, CUDAGraphMode.PIECEWISE)
+    assert state.num_actual_tokens == 2
+    assert state.num_tokens == 8
+    assert state.layers.rows.shape[0] == 8
+    assert state.layers.num_padded_rows is None
+    assert state.layers.run_graph is None
+    assert state.replay_stats["fallback"] == 1
 
 
 def test_break_without_trim_runs_the_whole_batch_through_the_replay_graph(state):
