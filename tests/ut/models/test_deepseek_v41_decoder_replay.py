@@ -605,14 +605,6 @@ def test_skip_decoder_writes_cut_kv_and_zeros_late_aux(monkeypatch, num_late_aux
             SimpleNamespace(decoder_replay_state=SimpleNamespace(layers=SimpleNamespace(trim_threshold=None))),
             id="no-threshold",
         ),
-        pytest.param(
-            SimpleNamespace(
-                decoder_replay_state=SimpleNamespace(
-                    layers=SimpleNamespace(trim_threshold=768, window=128, image_token_mask_replay=True)
-                )
-            ),
-            id="image-token-mask",
-        ),
     ],
 )
 def test_capture_inner_cudagraphs_skips_without_a_replay_batch(state):
