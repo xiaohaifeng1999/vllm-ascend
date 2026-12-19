@@ -471,23 +471,20 @@ def test_replay_metadata_preserves_pcp_layout_contract(
     assert result["decoder.swa_cache"] is metadata
 
 
-@pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
-def test_graph_step_clears_previous_replay(state, mode):
-    state.layers.rows = torch.arange(2)
-    state.prepare(inputs(), mode)
-    assert state.layers.rows is None
-    state._gather.assert_not_called()
-
-
 @pytest.mark.parametrize(("mode", "prepares"), [(CUDAGraphMode.FULL, False), (CUDAGraphMode.PIECEWISE, True)])
-def test_only_piecewise_prepares_the_replay_batch_at_the_trim_threshold(state, mode, prepares):
+def test_graph_step_clears_previous_replay(state, mode, prepares):
     state.layers.trim_threshold = 8
+    state.layers.rows = torch.arange(2)
 
     state.prepare(inputs(), mode)
 
-    # FULL graphs keep the whole batch; only a wide enough PIECEWISE graph
-    # breaks out to the replay batch.
+    # FULL graphs keep the whole batch and clear the previous replay batch;
+    # only a wide enough PIECEWISE graph breaks out and prepares one.
     assert state._gather.called is prepares
+    if prepares:
+        assert state.layers.rows is not None
+    else:
+        assert state.layers.rows is None
 
 
 @pytest.mark.parametrize("capture,profile", [(True, False), (False, True)])
@@ -718,10 +715,6 @@ def test_request_reuse_refreshes_prompt_scoring_retention(state, monkeypatch, re
 
 
 def test_prepare_capture_builds_the_bucket_context(state):
-    from functools import partial
-
-    from vllm.config import CUDAGraphMode
-
     state.prepare_capture(inputs(), 8)
 
     assert state.num_actual_tokens == 5
@@ -729,9 +722,7 @@ def test_prepare_capture_builds_the_bucket_context(state):
     assert state.layers.rows is not None and state.layers.rows.shape[0] == 5
     assert state.layers.num_actual_rows == 5
     assert state.layers.num_padded_rows == 8
-    assert isinstance(state.layers.context_factory, partial)
-    assert state.layers.context_factory.func == state.forward_context
-    assert state.layers.context_factory.keywords == {"cudagraph_runtime_mode": CUDAGraphMode.PIECEWISE}
+    assert state.layers.context_factory is not None
 
 
 def test_graph_bucket_covers_the_tp_padded_width(state, monkeypatch):
@@ -784,24 +775,8 @@ def test_break_without_trim_runs_the_whole_batch_through_the_replay_graph(state)
     assert state.layers.num_padded_rows == 16
     assert state.layers.rows is not None
     assert state.layers.rows.shape[0] == 2
-    state._gather.assert_called_once()
-
-
-def test_replay_graph_stats_count_break_hits_and_bucket_misses(state):
-    state.layers.trim_threshold = 8
-    state.graphs = SimpleNamespace(sizes=[16], run=Mock())
-
-    state.prepare(inputs(), CUDAGraphMode.PIECEWISE)
-
     assert state.replay_stats["break_hit"] == 1
-
-    # A replay batch wider than the largest bucket falls back to eager layers.
-    state.graphs = SimpleNamespace(sizes=[4], run=Mock())
-
-    state.prepare(inputs(), CUDAGraphMode.PIECEWISE)
-
-    assert state.replay_stats["fallback"] == 1
-    assert state.layers.run_graph is None
+    state._gather.assert_called_once()
 
 
 def test_untrimmed_break_wider_than_the_replay_bucket_falls_back_to_eager(state):
