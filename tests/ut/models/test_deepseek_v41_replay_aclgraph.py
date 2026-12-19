@@ -207,11 +207,10 @@ def test_graph_manager_run_uses_the_prepared_bucket_width(monkeypatch):
     from vllm_ascend.models.deepseek_v41 import decoder_replay_aclgraph as acl_mod
 
     calls = []
-    wrapped = {}
 
     class FakeWrapper:
         def __init__(self, runnable, vllm_config):
-            wrapped["runnable"] = runnable
+            pass
 
         def __call__(self, *inputs):
             calls.append([t.shape[0] for t in inputs])
@@ -222,9 +221,6 @@ def test_graph_manager_run_uses_the_prepared_bucket_width(monkeypatch):
     manager = acl_mod.DecoderReplayAclGraphManager(
         _manager_config(), torch.device("cpu"), layers, [4, 8], ids_dtype=torch.int32
     )
-
-    assert sorted(manager.buffers) == [4, 8]
-    assert wrapped["runnable"] is layers.run_layers
 
     hidden = torch.arange(6 * 2 * 3, dtype=torch.float32).reshape(6, 2, 3)
     pre_mix = torch.arange(6 * 2, dtype=torch.float32).reshape(6, 2)

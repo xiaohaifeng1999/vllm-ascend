@@ -500,31 +500,42 @@ def test_trim_threshold_gate_basic_exclusions(mutate, expected):
 
 
 @pytest.mark.parametrize(
-    ("enable_ep", "comm_type", "expected"),
+    ("enable_ep", "comm_type", "replay_sizes", "expected", "captured_width"),
     [
-        (False, None, 768),
+        (False, None, [], 768, None),
         # DP=1 does not mean there is no EP MoE; the selector decides.
-        (True, "MC2", 768),
-        (True, "ALLGATHER", 768),
-        (True, "ALLTOALL", None),
-        (True, None, None),
+        (True, "MC2", [], 768, 512),
+        (True, "ALLGATHER", [], 768, 512),
+        (True, "ALLTOALL", [], None, 512),
+        (True, None, [], None, 512),
+        # An explicit replay bucket wider than the model graph is part of the
+        # width the selector is asked about.
+        (True, "MC2", [1024], 768, 1024),
+        (True, "ALLTOALL", [1024], None, 1024),
     ],
 )
-def test_trim_threshold_gate_expert_parallel_checks_selected_comm_method(monkeypatch, enable_ep, comm_type, expected):
+def test_trim_threshold_gate_expert_parallel_checks_selected_comm_method(
+    monkeypatch, enable_ep, comm_type, replay_sizes, expected, captured_width
+):
     from vllm_ascend.ascend_forward_context import MoECommType
     from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
-    monkeypatch.setattr(
-        "vllm_ascend.ascend_forward_context.select_moe_comm_method",
-        lambda width, config: None if comm_type is None else MoECommType[comm_type],
-    )
+    seen_widths = []
+
+    def select(width, config):
+        seen_widths.append(width)
+        return None if comm_type is None else MoECommType[comm_type]
+
+    monkeypatch.setattr("vllm_ascend.ascend_forward_context.select_moe_comm_method", select)
     state = _gate_state()
     state.vllm_config.parallel_config.enable_expert_parallel = enable_ep
+    state.vllm_config.compilation_config.decoder_replay_cudagraph_capture_sizes = replay_sizes
     layers = SimpleNamespace(window=128, trim_threshold=None)
 
     AscendModelState._initialize_replay_trim_threshold(state, layers)
 
     assert layers.trim_threshold == expected
+    assert seen_widths == ([] if captured_width is None else [captured_width])
 
 
 @pytest.mark.parametrize(("capturable", "expected"), [(True, 768), (False, None)])
@@ -620,7 +631,7 @@ def test_replay_graph_is_not_used_without_input_ids():
 
 @pytest.mark.parametrize(
     ("vision_n_layers", "mega", "expected"),
-    [(0, True, False), (2, True, True)],
+    [(0, True, False), (2, False, False), (2, True, True)],
 )
 def test_make_decoder_replay_flags_the_image_token_mask(monkeypatch, vision_n_layers, mega, expected):
     import vllm_ascend.ascend_config as ascend_config
