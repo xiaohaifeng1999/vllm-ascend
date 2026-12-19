@@ -530,6 +530,8 @@ def test_trim_threshold_gate_expert_parallel_checks_selected_comm_method(
     state = _gate_state()
     state.vllm_config.parallel_config.enable_expert_parallel = enable_ep
     state.vllm_config.compilation_config.decoder_replay_cudagraph_capture_sizes = replay_sizes
+    if replay_sizes:
+        state.vllm_config.scheduler_config.max_num_batched_tokens = max(512, max(replay_sizes))
     layers = SimpleNamespace(window=128, trim_threshold=None)
 
     AscendModelState._initialize_replay_trim_threshold(state, layers)
